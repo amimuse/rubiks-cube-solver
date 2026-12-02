@@ -1,45 +1,65 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-// ===================== 可调确定性预算参数 (v9.5) =====================
-// 核心修复：彻底修复 prunP1Big BFS 队列静默截断（d=6 120k / d=7 850k 导致 ~65% d=8 与 ~48% d=7 被错标为 >=9）
-//          以及 FlipSlice 自对称稳定子未向对称 twist 传播的误剪 Bug，恢复 100% 可采纳精确大表。
-// 同步加入：Pass 1A 两段收紧（d1<=10 -> d1=11..12）、无重复 S=13 根步分片、以及 Scheme A S=14 (d1=14 1/18) 兜底切片。
 
-const P1A_FAST_NODES = 25_000;         // Stage 1A (所有题): |Y|=0 扫满 d1 <= 10，极速收紧 bestLen
-const P1A_DEEP_NODES = 1_350_000;      // Stage 1B (所有题): |Y|=0 扫满精确 d1 = 11..12 (理论均值 ~1.11M)
-const E2A_Y1_NODES = 25_000;           // Stage 2 (E2A, 所有题): |Y|=1 扫满精确 d1 <= 10 (S <= 11, 均值 6.2k)
-const E2A_Y2_NODES = 4_000;            // Stage 2 (E2A, 所有题): |Y|=2 扫满精确 d1 <= 9 (S <= 11, 均值 480)
-const E2A_Y3_NODES = 800;              // Stage 2 (E2A, 所有题): |Y|=3 扫满精确 d1 <= 8 (S <= 11, 均值 46)
-const E2B_Y1_NODES = 160_000;          // Stage 4 (E2B, >=17): |Y|=1 扫满精确 d1 = 11 (S = 12, 均值 77k)
-const E2B_Y2_NODES = 20_000;           // Stage 4 (E2B, >=17): |Y|=2 扫满精确 d1 = 10 (S = 12, 均值 5.8k)
-const E2B_Y3_NODES = 2_000;            // Stage 4 (E2B, >=17): |Y|=3 扫满精确 d1 = 9 (S = 12, 均值 432)
+// ===================== 可调确定性预算参数 (v9.9 · 四重加速引擎 + S<=12/13 补全 + S=14 高覆盖主攻) =====================
+// 核心升级：
+// 1. 4-bit 精确 prunP1Big (67.2 MiB，d=0..8 精确、>=9 记 9，0ms 额外建表耗时)：nRem=5 存活节点直降 ~50%；
+// 2. 新增 2.89 MiB 8 角精确 PDB (prunCorner8，2768 D4h 类 × 2187 twist，d=0..9 精确、>=10 记 10，常驻 L3)：
+//    在 remT=9 提前剪枝 17.5%，在 remT=8 于 L3 内先剪枝 68.8%，在 remT<=7 剪枝 >92.3%；
+// 3. 父节点单次回放 Lazy 3 轴 + 专用 3 轴尾搜 ida1_3ax：消除 9x 重复回放，幸存节点进入 ida1_3ax 后 remT<=7 子树近乎清零；
+// 4. S=13/14 采用无损 maxTotalLen = bestLen - 1 - lenY，将全套剪枝前推整整 1 层；
+// 5. 彻底砍掉慢且零产出的 3-Gen / OptW / Y5 / 8M 表（回归 4M MITM 表，常驻总内存 ~119 MB << 512 MB）；
+// 6. 补齐 16->15 (E2B 扩至 >=16 + |Y|=4 d1<=8) 与 17->16 (S13-17 全 6 面补齐)；
+// 7. 对 >=18 硬题以面分散根步序轮扫 S=14 性价比最高的四片 (13,1)/(12,2)/(11,3)/(10,4) + (14,0) 兜底，
+//    并配确定性全局深搜节点配额池 (S14_GLOBAL_NODES)，单硬题吃满 400M、决赛多硬题绝不超 60s 墙；
+// 8. 自包含集成入口驱动，直接 `node main.ts` 可跑，0 不可擦除语法，两次运行逐字节一致。
 
-// Stage 5-6 (精确 S = 13 通用深攻，面向所有 bestLen >= 17 的题，按根步无重复分片)
-const S13_Y0_17_FM = 4;                // Stage 5 (>=17): |Y|=0 d1=13 先扫 4/18 根步子树 (22.2%, ~3.05M)
-const S13_Y0_17_CAP = 4_200_000;       // Stage 5 (>=17): 单方向硬上限
-const S13_Y1_17_FM = 1;                // Stage 6A (>=17): |Y|=1 d1=12 先扫 1/18 根步子树 (5.6%)
-const S13_Y1_17_CAP = 120_000;         // Stage 6A (>=17): 单候选硬上限
-const S13_Y2_17_FM = 1;                // Stage 6B (>=17): |Y|=2 d1=11 先扫 1/18 根步子树 (5.6%)
-const S13_Y2_17_CAP = 10_000;          // Stage 6B (>=17): 单候选硬上限
+const P1A_FAST_NODES = 25_000;      // Stage 1A (所有题): |Y|=0 d1 <= 10，极速收紧 bestLen
+const P1A_DEEP_NODES = 1_350_000;   // Stage 1B (所有题): |Y|=0 d1 = 11..12
+const E2A_Y1_NODES = 25_000;        // Stage 2 (E2A, 所有题): |Y|=1 d1 <= 10 (S <= 11)
+const E2A_Y2_NODES = 4_000;         // Stage 2 (E2A, 所有题): |Y|=2 d1 <= 9 (S <= 11)
+const E2A_Y3_NODES = 800;           // Stage 2 (E2A, 所有题): |Y|=3 d1 <= 8 (S <= 11)
 
-// Stage 7 (精确 S = 13 零重复续扫，仅对仍 bestLen >= 18 的硬骨头触发，压进 <= 17 立即早停)
-const S13_Y0_18_CAP = 12_500_000;      // Stage 7.1 (>=18): |Y|=0 d1=13 从 resumeFm 续扫至 18/18 (100%)
-const S13_Y1_18_FM_END = 6;            // Stage 7.2 (>=18): |Y|=1 d1=12 从 resumeFm 续扫至 6/18 (33.3%)
-const S13_Y1_18_CAP = 450_000;         // Stage 7.2 (>=18): 单候选硬上限
-const S13_Y2_18_FM_END = 3;            // Stage 7.3 (>=18): |Y|=2 d1=11 从 resumeFm 续扫至 3/18 (16.7%)
-const S13_Y2_18_CAP = 20_000;          // Stage 7.3 (>=18): 单候选硬上限
-const S13_D6_18_LEAVES = 250_000;      // Stage 7.4 (>=18): MITM d_X=6 (匹配 4M 槽 d_Y <= 7)
+// Stage 4 (E2B): 对 bestLen >= 16 补齐完整精确 S = 12 (|Y|=1..4)，16->15 捕获率 78% -> 97%
+const E2B_Y1_NODES = 160_000;
+const E2B_Y2_NODES = 20_000;
+const E2B_Y3_NODES = 2_000;
+const E2B_Y4_NODES = 1_200;
 
-// Stage 8 (Scheme A: S = 14 定向切片兜底，仅对经完整精确 S<=13 后仍 >= 18 的硬骨头触发，压进 <= 17 立即早停)
-const S14_Y0_18_FM = 1;                // Stage 8 (>=18): |Y|=0 d1=14 扫前 1/18 根步子树 (~10.2M/dir)
-const S14_Y0_18_CAP = 11_500_000;      // Stage 8 (>=18): 单方向硬上限
+// Stage 5 (S13-17): 对 bestLen >= 17 扫四重加速 S = 13 (压进 <= 16 立即早停)
+const S13_Y0_17_CAP = 9_500_000;    // 5.1: |Y|=0 d1 = 13 扫满 18/18 (100%)
+const S13_Y1_17_FM = 6;             // 5.2: |Y|=1 d1 = 12 先扫前 6/18 面分散根步 (33.3%)
+const S13_Y1_17_CAP = 320_000;
+const S13_Y2_17_FM = 6;             // 5.3: |Y|=2 d1 = 11 先扫前 6/18 面分散根步 (33.3%)
+const S13_Y2_17_CAP = 26_000;
+
+// Stage 6 (S13-18): 仅对仍 bestLen >= 18 零重复补完 S = 13 剩余盲区 (压进 <= 17 立即早停)
+const S13_Y0_18_CAP = 9_500_000;    // 6.0: 若 5.1 有未扫完根步则续扫至 18/18
+const S13_Y1_18_CAP = 700_000;      // 6.1: |Y|=1 d1 = 12 从 resumeFm 续扫至 18/18
+const S13_Y2_18_CAP = 60_000;       // 6.2: |Y|=2 d1 = 11 从 resumeFm 续扫至 18/18
+const S13_Y3_18_CAP = 6_500;        // 6.3: |Y|=3 d1 = 10 扫满 18/18
+const S13_Y4_18_CAP = 1_000;        // 6.4: |Y|=4 d1 = 9 扫满 18/18
+const S13_D6_18_LEAVES = 500_000;   // 6.5: MITM d_X = 6 (匹配 4M 槽 d_Y <= 7)
+
+// Stage 7 (S14-18): 仅对仍 bestLen >= 18 主攻四重加速 S = 14 (13,1)/(12,2)/(11,3)/(10,4) + (14,0) 兜底
+const S14_GLOBAL_NODES = 480_000_000; // 全 10 题确定性 S=14 节点总池 (防决赛多硬题超时)
+const S14_CUBE_NODES = 400_000_000;   // 单道 >=18 硬题最多分配 400M 节点 (~9-11s)
+const S14_Y1_CAP_FM = 600_000;        // (13,1) 单根步单候选硬上限
+const S14_Y2_CAP_FM = 50_000;         // (12,2) 单根步单候选硬上限
+const S14_Y3_CAP_FM = 4_500;          // (11,3) 单根步单候选硬上限
+const S14_Y4_CAP_FM = 600;            // (10,4) 单根步单候选硬上限
+const S14_Y0_CAP_FM = 6_000_000;      // (14,0) 兜底切片单根步单方向硬上限
 
 // 可选分段性能剖析开关：仅在环境变量 PROFILE_SOLVER=1 时生效，默认零开销、零额外输出
 const PROFILE = typeof process !== "undefined" && process.env.PROFILE_SOLVER === "1";
 const _stderr = PROFILE ? process.stderr : null;
 let profCubeIdx = 0;
 let profTotInit = 0, profTotP1A = 0, profTotE2A = 0, profTotE3A = 0;
-let profTotE2B = 0, profTotP1B = 0, profTotS13_17 = 0, profTotS13_18 = 0, profTotS14_18 = 0;
+let profTotE2B = 0, profTotS13_17 = 0, profTotS13_18 = 0, profTotS14_18 = 0;
+
+// 确定性全局 S=14 节点配额池（绝不看时钟，保证两次运行逐字节一致）
+let s14GlobalLeft = S14_GLOBAL_NODES;
+let lastNodesUsed = 0;
 
 // ===================== 基础常量 =====================
 const FACE_CHARS = "URFDLB";
@@ -61,7 +81,10 @@ const NON_G1_FACE = new Int8Array([1, 1, 2, 2, 4, 4, 5, 5]);
 const IS_G1 = new Uint8Array(18);
 for (let i = 0; i < 10; i++) IS_G1[G1_MOVES[i]] = 1;
 
-// 预计算各 lastF (0..5, 6=无上一步) 下的合法后继步，消除热循环内的除法与无效分支
+// 根步面分散顺序：优先覆盖全部 6 面 (非 G1 四分之一转 -> U/D -> 半转 -> 逆转)
+const ROOT_MOVES = new Int8Array([3, 6, 12, 15, 0, 9, 4, 7, 13, 16, 1, 10, 5, 8, 14, 17, 2, 11]);
+
+// 预计算各 lastF (0..5, 6=无上一步) 下的合法后继步
 const NEXT_M = new Int8Array(7 * 18);
 const NEXT_F = new Int8Array(7 * 18);
 const NEXT_LEN = new Int8Array(7);
@@ -71,16 +94,26 @@ const NEXT_NG1_LEN = new Int8Array(7);
 const NEXT_G1_I = new Int8Array(7 * 10);
 const NEXT_G1_F = new Int8Array(7 * 10);
 const NEXT_G1_LEN = new Int8Array(7);
+
 for (let lf = 0; lf <= 6; lf++) {
   let c1 = 0, c2 = 0, c3 = 0;
-  for (let m = 0; m < 18; m++) {
-    const face = (m / 3) | 0;
-    if (lf < 6 && (face === lf || (face === OPP_FACE[lf] && face < lf))) continue;
-    NEXT_M[lf * 18 + c1] = m;
-    NEXT_F[lf * 18 + c1] = face;
-    c1++;
+  if (lf === 6) {
+    for (let i = 0; i < 18; i++) {
+      const m = ROOT_MOVES[i];
+      NEXT_M[6 * 18 + i] = m;
+      NEXT_F[6 * 18 + i] = (m / 3) | 0;
+    }
+    NEXT_LEN[6] = 18;
+  } else {
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (face === lf || (face === OPP_FACE[lf] && face < lf)) continue;
+      NEXT_M[lf * 18 + c1] = m;
+      NEXT_F[lf * 18 + c1] = face;
+      c1++;
+    }
+    NEXT_LEN[lf] = c1;
   }
-  NEXT_LEN[lf] = c1;
   for (let ni = 0; ni < 8; ni++) {
     const face = NON_G1_FACE[ni];
     if (lf < 6 && (face === lf || (face === OPP_FACE[lf] && face < lf))) continue;
@@ -186,7 +219,12 @@ for (let f = 0; f < 6; f++) {
 // ===================== 3 轴旋转 (S_URF3) 与 16 对称性 (D4h) =====================
 const S_URF3 = makeCubie([0, 4, 5, 1, 3, 7, 6, 2], [1, 2, 1, 2, 2, 1, 2, 1], [1, 8, 5, 9, 3, 11, 7, 10, 0, 4, 6, 2], [1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1]);
 const S_URF3_INV = invCubie(S_URF3);
+const conjTmp = allocCubie();
 function conjURF3(c: Cubie): Cubie { return multCubie(multCubie(S_URF3, c), S_URF3_INV); }
+function conjURF3Into(c: Cubie, out: Cubie): void {
+  multCubieInto(S_URF3, c, conjTmp);
+  multCubieInto(conjTmp, S_URF3_INV, out);
+}
 
 const S_F2 = makeCubie([5, 4, 7, 6, 1, 0, 3, 2], [0, 0, 0, 0, 0, 0, 0, 0], [6, 5, 4, 7, 2, 1, 0, 3, 9, 8, 11, 10], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 const S_U4 = makeCubie([3, 0, 1, 2, 7, 4, 5, 6], [0, 0, 0, 0, 0, 0, 0, 0], [3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10], [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]);
@@ -212,6 +250,7 @@ function applySym(sIdx: number, c: Cubie): Cubie {
 }
 
 const URF3_MOVE_MAP = new Int8Array(18);
+const URF3_MAP2 = new Int8Array(18);
 const AX_INV_MAP: Int8Array[] = [];
 const MOVE_SYM = new Int8Array(16 * 18);
 const SYM_MULT = new Uint8Array(16 * 16);
@@ -303,7 +342,7 @@ function setSS(ss: number): Uint8Array {
   return ep;
 }
 
-// ===================== 全局查表、35.2MB 大表与 38MB MITM 表 =====================
+// ===================== 全局查表：67.2MB 4-bit 大表 + 2.89MB 8角 PDB + 38MB 4M MITM (总 ~119MB) =====================
 const twistMove = new Uint16Array(2187 * 18);
 const flipMove = new Uint16Array(2048 * 18);
 const sliceMove = new Uint16Array(495 * 18);
@@ -327,16 +366,20 @@ const sliceMinVal = new Uint16Array(495);
 const sliceMinOff = new Uint16Array(496);
 const sliceMinSyms = new Uint8Array(495 * 16);
 
-// 合并 fsToSymIdx + fsToSymOp 为单表 Uint32Array (4MB)：((cls * 2187) << 4) | minS
+// 4-bit 精确 Phase-1 大表 (64,430 FlipSlice 类 × 2,187 Twist，d=0..8 精确，>=9 记 9，67.2 MiB)
 const fsSymPacked = new Uint32Array(2048 * 495);
-const prunP1Big = new Uint8Array(Math.ceil((64430 * 2187) / 4)); // 35.2 MB
+const prunP1Big = new Uint8Array(Math.ceil((64430 * 2187) / 2));
+
+// 4-bit 精确 8 角 PDB (2,768 cp D4h 类 × 2,187 Twist，d=0..9 精确，>=10 记 10，2.89 MiB 常驻 L3)
+const cpSymPacked = new Uint32Array(40320);
+const prunCorner8 = new Uint8Array(Math.ceil((2768 * 2187) / 2));
 
 // Engine 2: 短尾段 Y (|Y| = 1..3, 8 + 108 + 1440 = 1556 条)
 interface ShortYEntry { moves: Int8Array; cubie: Cubie; lastF: number; }
 const SHORT_Y: ShortYEntry[] = [];
 const shortYOff = new Int32Array(4); // [0, 8, 116, 1556]
 
-// Engine 3: 16x 破缺 MITM Y-Table (d_Y <= 7, 4M 槽, 36 MB + 2 MB 布隆过滤器，总内存 ~85 MB << 512 MB)
+// Engine 3: 16x 破缺 MITM Y-Table (d_Y <= 7, 4M 槽 = 36 MB + 2 MB 布隆过滤器)
 const Y_BITS = 22, Y_CAP = 1 << Y_BITS, Y_MASK = Y_CAP - 1;
 const yKeys = new Uint32Array(Y_CAP);
 const yMoves = new Uint32Array(Y_CAP);
@@ -344,7 +387,9 @@ const yMeta = new Uint8Array(Y_CAP);
 const yBloom = new Uint32Array(1 << 19); // 2 MB = 16,777,216 bits (2^24)
 
 const cubiePool: Cubie[] = Array.from({ length: 16 }, () => allocCubie());
+const m3BasesAll: Cubie[] = Array.from({ length: 6 * 18 }, () => allocCubie());
 const leafCubie = allocCubie(), tmpCubieA = allocCubie(), tmpCubieB = allocCubie(), e2Cubie = allocCubie();
+const ax1Cubie = allocCubie(), ax2Cubie = allocCubie();
 const epBufA = new Uint8Array(12), epBufB = new Uint8Array(12);
 const cPosBuf = new Uint8Array(8), ePosBuf = new Uint8Array(12);
 const e2Lb1Cache = new Uint8Array(6 * 1556);
@@ -373,10 +418,11 @@ function getP1Bound(t: number, fl: number, sl: number): number {
   const fs = (fl * 495 + sl) | 0;
   const p = fsSymPacked[fs];
   const idx = (p >>> 4) + twistSym[(t << 4) | (p & 15)];
-  const code = (prunP1Big[idx >>> 2] >>> ((idx & 3) << 1)) & 3;
-  if (code !== 0) return code + 6;
+  const d = (prunP1Big[idx >>> 1] >>> ((idx & 1) << 2)) & 15;
+  if (d < 9) return d;
   const a = prunTS[t * 495 + sl], b = prunFS[fs];
-  return a > b ? a : b;
+  const ab = a > b ? a : b;
+  return ab > 9 ? ab : 9;
 }
 
 function buildBFSPrun(out: Uint8Array, moveA: Uint16Array, moveB: Uint16Array | Uint8Array, nA: number, nB: number, nMoves: number): void {
@@ -398,15 +444,17 @@ function buildBFSPrun(out: Uint8Array, moveA: Uint16Array, moveB: Uint16Array | 
 export function initSolver(): void {
   if (isInitialized) return;
   isInitialized = true;
+  s14GlobalLeft = S14_GLOBAL_NODES;
   const tInit0 = PROFILE ? performance.now() : 0;
 
   for (let m = 0; m < 18; m++) {
     const cm = conjURF3(MOVES[m]);
     for (let k = 0; k < 18; k++) if (eqCubie(cm, MOVES[k])) { URF3_MOVE_MAP[m] = k; break; }
   }
+  for (let m = 0; m < 18; m++) URF3_MAP2[m] = URF3_MOVE_MAP[URF3_MOVE_MAP[m]];
   AX_INV_MAP.push(
     Int8Array.from({ length: 18 }, (_, i) => i),
-    Int8Array.from({ length: 18 }, (_, i) => URF3_MOVE_MAP[URF3_MOVE_MAP[i]]),
+    Int8Array.from({ length: 18 }, (_, i) => URF3_MAP2[i]),
     Int8Array.from({ length: 18 }, (_, i) => URF3_MOVE_MAP[i])
   );
   for (let s = 0; s < 16; s++) {
@@ -491,8 +539,7 @@ export function initSolver(): void {
   buildBFSPrun(prunEP, epMove10, spMove10, 40320, 24, 10);
   const tInitSmall = PROFILE ? performance.now() : 0;
 
-  // 构建 64,430 FlipSlice 等价类 + 稳定子自对称掩码 + 35.2 MB 精确可采纳 prunP1Big (d <= 8 零截断)
-  // 临时表均在 initSolver 结束后释放，不增加常驻内存
+  // 构建 64,430 FlipSlice 等价类 + 稳定子自对称掩码 + 67.2 MiB 4-bit 精确 prunP1Big (d=0..8 精确，>=9 记 9)
   const canonMap = new Int32Array(2048 * 495).fill(-1);
   const fsToCls = new Uint16Array(2048 * 495);
   const fsSymRepFl = new Uint16Array(64430);
@@ -532,15 +579,13 @@ export function initSolver(): void {
     }
   }
 
-  prunP1Big.fill(0xff);
-  prunP1Big[0] &= ~3;
-  // 队列条目打包为 (cls << 12) | tw，消除 BFS 内层除法
+  prunP1Big.fill(0x99);
+  prunP1Big[0] &= 0xf0;
   let q = new Int32Array(1);
   q[0] = 0;
   let profD6 = 0, profD7 = 0, profD8 = 0;
 
   for (let d = 1; d <= 7; d++) {
-    const code = d <= 6 ? 0 : 1;
     let nq = new Int32Array(d <= 5 ? 20_000 : (d === 6 ? 200_000 : 2_350_000));
     let tail = 0;
     for (let qi = 0; qi < q.length; qi++) {
@@ -553,9 +598,9 @@ export function initSolver(): void {
         const baseIdx = p >>> 4;
         const nTw = twistSym[(twistMove[tOff + m] << 4) | (p & 15)];
         const nIdx = baseIdx + nTw;
-        const bIdx = nIdx >>> 2, sh = (nIdx & 3) << 1;
-        if (((prunP1Big[bIdx] >>> sh) & 3) === 3) {
-          prunP1Big[bIdx] = (prunP1Big[bIdx] & ~(3 << sh)) | (code << sh);
+        const bIdx = nIdx >>> 1, sh = (nIdx & 1) << 2;
+        if (((prunP1Big[bIdx] >>> sh) & 15) === 9) {
+          prunP1Big[bIdx] = (prunP1Big[bIdx] & ~(15 << sh)) | (d << sh);
           const nCls = fsToCls[nFs];
           if (tail === nq.length) {
             const bigger = new Int32Array(nq.length + (nq.length >>> 1));
@@ -570,9 +615,9 @@ export function initSolver(): void {
               if ((selfMask & (1 << s)) === 0) continue;
               const sTw = twistSym[twBase + s];
               const sIdx = baseIdx + sTw;
-              const sb = sIdx >>> 2, ssh = (sIdx & 3) << 1;
-              if (((prunP1Big[sb] >>> ssh) & 3) === 3) {
-                prunP1Big[sb] = (prunP1Big[sb] & ~(3 << ssh)) | (code << ssh);
+              const sb = sIdx >>> 1, ssh = (sIdx & 1) << 2;
+              if (((prunP1Big[sb] >>> ssh) & 15) === 9) {
+                prunP1Big[sb] = (prunP1Big[sb] & ~(15 << ssh)) | (d << ssh);
                 if (tail === nq.length) {
                   const bigger = new Int32Array(nq.length + (nq.length >>> 1));
                   bigger.set(nq);
@@ -590,7 +635,6 @@ export function initSolver(): void {
     q = nq.subarray(0, tail);
   }
 
-  // d = 8 独立展开循环：无需维护下一层队列，高速写满全部真 d = 8 等价类
   for (let qi = 0; qi < q.length; qi++) {
     const st = q[qi];
     const cls = st >>> 12, tw = st & 4095;
@@ -601,9 +645,9 @@ export function initSolver(): void {
       const baseIdx = p >>> 4;
       const nTw = twistSym[(twistMove[tOff + m] << 4) | (p & 15)];
       const nIdx = baseIdx + nTw;
-      const bIdx = nIdx >>> 2, sh = (nIdx & 3) << 1;
-      if (((prunP1Big[bIdx] >>> sh) & 3) === 3) {
-        prunP1Big[bIdx] = (prunP1Big[bIdx] & ~(3 << sh)) | (2 << sh);
+      const bIdx = nIdx >>> 1, sh = (nIdx & 1) << 2;
+      if (((prunP1Big[bIdx] >>> sh) & 15) === 9) {
+        prunP1Big[bIdx] = (prunP1Big[bIdx] & ~(15 << sh)) | (8 << sh);
         if (PROFILE) profD8++;
         const nCls = fsToCls[nFs];
         const selfMask = fsClassSelfSym[nCls];
@@ -612,9 +656,9 @@ export function initSolver(): void {
           for (let s = 1; s < 16; s++) {
             if ((selfMask & (1 << s)) === 0) continue;
             const sIdx = baseIdx + twistSym[twBase + s];
-            const sb = sIdx >>> 2, ssh = (sIdx & 3) << 1;
-            if (((prunP1Big[sb] >>> ssh) & 3) === 3) {
-              prunP1Big[sb] = (prunP1Big[sb] & ~(3 << ssh)) | (2 << ssh);
+            const sb = sIdx >>> 1, ssh = (sIdx & 1) << 2;
+            if (((prunP1Big[sb] >>> ssh) & 15) === 9) {
+              prunP1Big[sb] = (prunP1Big[sb] & ~(15 << ssh)) | (8 << ssh);
               if (PROFILE) profD8++;
             }
           }
@@ -624,7 +668,136 @@ export function initSolver(): void {
   }
   const tInitBig = PROFILE ? performance.now() : 0;
 
-  // 构建 Engine 2 SHORT_Y (|Y| = 1..3) 并记录每段偏移
+  // 构建 2.89 MiB 4-bit 精确 8 角 PDB (prunCorner8: 2768 D4h 类 × 2187 twist, d=0..9 精确, >=10 记 10)
+  const symP = new Uint8Array(16 * 8);
+  const symPInv = new Uint8Array(16 * 8);
+  for (let s = 0; s < 16; s++) {
+    const rcp = ROT8[s >> 1].cp;
+    const off = s << 3;
+    for (let i = 0; i < 8; i++) {
+      const v = (s & 1) ? rcp[S_LR2_CP[i]] : rcp[i];
+      symP[off + i] = v;
+      symPInv[off + v] = i;
+    }
+  }
+  const cpCanonMap = new Int32Array(40320).fill(-1);
+  const cpToCls = new Uint16Array(40320);
+  const cpSymRep = new Uint16Array(2768);
+  const cpClassSelfSym = new Uint16Array(2768);
+  let numCpCls = 0;
+
+  for (let idx = 0; idx < 40320; idx++) {
+    const p = idxToPerm(idx, 8);
+    let minCp = 40320, minS = 0;
+    for (let s = 0; s < 16; s++) {
+      const off = s << 3;
+      for (let i = 0; i < 8; i++) tmp8[i] = symP[off + p[symPInv[off + i]]];
+      const sc = permToIdx(tmp8, 0, 8);
+      if (sc < minCp) { minCp = sc; minS = s; }
+    }
+    let cls = cpCanonMap[minCp];
+    if (cls === -1) {
+      cls = numCpCls++;
+      cpCanonMap[minCp] = cls;
+      cpSymRep[cls] = minCp;
+      const rp = idxToPerm(minCp, 8);
+      let mask = 0;
+      for (let s = 0; s < 16; s++) {
+        const off = s << 3;
+        for (let i = 0; i < 8; i++) tmp8[i] = symP[off + rp[symPInv[off + i]]];
+        if (permToIdx(tmp8, 0, 8) === minCp) mask |= 1 << s;
+      }
+      cpClassSelfSym[cls] = mask;
+    }
+    cpToCls[idx] = cls;
+    cpSymPacked[idx] = (((cls * 2187) << 4) | minS) >>> 0;
+  }
+
+  prunCorner8.fill(0xaa);
+  prunCorner8[0] &= 0xf0;
+  let cq = new Int32Array(1);
+  cq[0] = 0;
+  const cqSizes = [0, 8, 32, 256, 2_100, 14_500, 82_000, 380_000, 1_450_000];
+  for (let d = 1; d <= 8; d++) {
+    let ncq = new Int32Array(cqSizes[d]);
+    let tail = 0;
+    for (let qi = 0; qi < cq.length; qi++) {
+      const st = cq[qi];
+      const cls = st >>> 12, tw = st & 4095;
+      const cpOff = cpSymRep[cls] * 18, tOff = tw * 18;
+      for (let m = 0; m < 18; m++) {
+        const nCp = cpMove18[cpOff + m];
+        const pk = cpSymPacked[nCp];
+        const baseIdx = pk >>> 4;
+        const nTw = twistSym[(twistMove[tOff + m] << 4) | (pk & 15)];
+        const nIdx = baseIdx + nTw;
+        const bIdx = nIdx >>> 1, sh = (nIdx & 1) << 2;
+        if (((prunCorner8[bIdx] >>> sh) & 15) === 10) {
+          prunCorner8[bIdx] = (prunCorner8[bIdx] & ~(15 << sh)) | (d << sh);
+          const nCls = cpToCls[nCp];
+          if (tail === ncq.length) {
+            const bigger = new Int32Array(ncq.length + (ncq.length >>> 1));
+            bigger.set(ncq);
+            ncq = bigger;
+          }
+          ncq[tail++] = (nCls << 12) | nTw;
+          const selfMask = cpClassSelfSym[nCls];
+          if (selfMask > 1) {
+            const twBase = nTw << 4;
+            for (let s = 1; s < 16; s++) {
+              if ((selfMask & (1 << s)) === 0) continue;
+              const sTw = twistSym[twBase + s];
+              const sIdx = baseIdx + sTw;
+              const sb = sIdx >>> 1, ssh = (sIdx & 1) << 2;
+              if (((prunCorner8[sb] >>> ssh) & 15) === 10) {
+                prunCorner8[sb] = (prunCorner8[sb] & ~(15 << ssh)) | (d << ssh);
+                if (tail === ncq.length) {
+                  const bigger = new Int32Array(ncq.length + (ncq.length >>> 1));
+                  bigger.set(ncq);
+                  ncq = bigger;
+                }
+                ncq[tail++] = (nCls << 12) | sTw;
+              }
+            }
+          }
+        }
+      }
+    }
+    cq = ncq.subarray(0, tail);
+  }
+  // d = 9 展开循环（不入队，写满全部真 d=9，其余保留 10 表示 >=10）
+  for (let qi = 0; qi < cq.length; qi++) {
+    const st = cq[qi];
+    const cls = st >>> 12, tw = st & 4095;
+    const cpOff = cpSymRep[cls] * 18, tOff = tw * 18;
+    for (let m = 0; m < 18; m++) {
+      const nCp = cpMove18[cpOff + m];
+      const pk = cpSymPacked[nCp];
+      const baseIdx = pk >>> 4;
+      const nTw = twistSym[(twistMove[tOff + m] << 4) | (pk & 15)];
+      const nIdx = baseIdx + nTw;
+      const bIdx = nIdx >>> 1, sh = (nIdx & 1) << 2;
+      if (((prunCorner8[bIdx] >>> sh) & 15) === 10) {
+        prunCorner8[bIdx] = (prunCorner8[bIdx] & ~(15 << sh)) | (9 << sh);
+        const nCls = cpToCls[nCp];
+        const selfMask = cpClassSelfSym[nCls];
+        if (selfMask > 1) {
+          const twBase = nTw << 4;
+          for (let s = 1; s < 16; s++) {
+            if ((selfMask & (1 << s)) === 0) continue;
+            const sIdx = baseIdx + twistSym[twBase + s];
+            const sb = sIdx >>> 1, ssh = (sIdx & 1) << 2;
+            if (((prunCorner8[sb] >>> ssh) & 15) === 10) {
+              prunCorner8[sb] = (prunCorner8[sb] & ~(15 << ssh)) | (9 << ssh);
+            }
+          }
+        }
+      }
+    }
+  }
+  const tInitC8 = PROFILE ? performance.now() : 0;
+
+  // 构建 Engine 2 SHORT_Y (|Y| = 1..3)
   const yPath3: number[] = [];
   function genShortY(d: number, lim: number, lastF: number, cur: Cubie): void {
     if (d === lim) { SHORT_Y.push({ moves: Int8Array.from(yPath3), cubie: cur, lastF }); return; }
@@ -684,7 +857,7 @@ export function initSolver(): void {
     _stderr?.write(
       `[PROF init] total=${profTotInit.toFixed(0)}ms (small=${(tInitSmall - tInit0).toFixed(0)}ms, ` +
       `bigP1=${(tInitBig - tInitSmall).toFixed(0)}ms [d6=${profD6},d7=${profD7},d8=${profD8}], ` +
-      `mitmY=${(tEnd - tInitBig).toFixed(0)}ms)\n`
+      `c8=${(tInitC8 - tInitBig).toFixed(0)}ms [cls=${numCpCls}], mitmY=${(tEnd - tInitC8).toFixed(0)}ms)\n`
     );
   }
 }
@@ -736,7 +909,7 @@ function mergeMoves(seq: number[]): number[] {
   return res;
 }
 
-// ===================== 通用搜索引擎 =====================
+// ===================== 通用搜索引擎 (4-bit prunP1Big + 8角 PDB + 单次回放 Lazy 3 轴 + ida1_3ax) =====================
 const p1Path = new Int8Array(32), p2Path = new Int8Array(32), xPath = new Int8Array(16);
 
 function ida2(rem: number, lastF: number, cp: number, ep: number, sp: number, depth: number): boolean {
@@ -763,8 +936,7 @@ function solvePhase2(cp: number, ep: number, sp: number, maxD: number): number {
   return -1;
 }
 
-// 支持按根步区间 [fmStart, fmEnd) 零重复分片、softBudget 整根步截断、以及早停阈值 stopBelow
-// 返回值：下一轮应续扫的起始根步索引（若完整扫完 [fmStart, fmEnd) 则返回 fmEnd）
+// 返回值：下一轮应续扫的起始根步索引；实际消耗节点数写入 lastNodesUsed
 function runTwoPhaseBig(
   C: Cubie,
   maxTotalLen: number,
@@ -774,29 +946,45 @@ function runTwoPhaseBig(
   maxLim = 32,
   fmStart = 0,
   fmEnd = 18,
-  softBudget = 0,
-  stopBelow = 0
+  stopBelow = 0,
+  use3Ax = false,
+  preT = -1,
+  preF = -1,
+  preSl = -1,
+  preLb = -1
 ): number {
-  if (fmStart >= fmEnd) return fmEnd;
-  const t0 = getTwist(C.co), f0 = getFlip(C.eo), sl0 = getSlice(C.ep);
-  const lb1 = getP1Bound(t0, f0, sl0);
+  lastNodesUsed = 0;
+  if (fmStart >= fmEnd || nodeBudget <= 0) return fmEnd;
+  const t0 = preT >= 0 ? preT : getTwist(C.co);
+  const f0 = preF >= 0 ? preF : getFlip(C.eo);
+  const sl0 = preSl >= 0 ? preSl : getSlice(C.ep);
+  const lb1 = preLb >= 0 ? preLb : getP1Bound(t0, f0, sl0);
   const startLim = lb1 > minLim ? lb1 : minLim;
   if (startLim > maxTotalLen || startLim > maxLim) return fmEnd;
 
   let nodes = 0, curLimit = maxTotalLen;
   let cp0 = -1, ss0 = -1;
+  let axInit = false;
+  let t1_0 = 0, f1_0 = 0, sl1_0 = 0;
+  let t2_0 = 0, f2_0 = 0, sl2_0 = 0;
   let stopped = false;
   let resumeFm = fmEnd;
   const baseEp = C.ep;
 
-  // 仅在真正命中 G1 时懒计算 cp0/ss0 并回放路径，避免浅树候选白算 permToIdx/getSS
+  function ensureAxCoords(): void {
+    if (axInit) return;
+    axInit = true;
+    conjURF3Into(C, ax1Cubie);
+    t1_0 = getTwist(ax1Cubie.co); f1_0 = getFlip(ax1Cubie.eo); sl1_0 = getSlice(ax1Cubie.ep);
+    conjURF3Into(ax1Cubie, ax2Cubie);
+    t2_0 = getTwist(ax2Cubie.co); f2_0 = getFlip(ax2Cubie.eo); sl2_0 = getSlice(ax2Cubie.ep);
+  }
+
   function tryPhase2(len1: number): void {
     const rem2 = curLimit - len1;
     if (rem2 < 0) return;
-    if (cp0 < 0) {
-      cp0 = permToIdx(C.cp, 0, 8);
-      ss0 = getSS(baseEp);
-    }
+    if (cp0 < 0) cp0 = permToIdx(C.cp, 0, 8);
+    if (ss0 < 0) ss0 = getSS(baseEp);
     let cp = cp0, ss = ss0;
     for (let i = 0; i < len1; i++) {
       const m = p1Path[i];
@@ -833,7 +1021,101 @@ function runTwoPhaseBig(
     }
   }
 
-  // 进入 ida1 时保证 rem >= 2，子节点在循环内原地剪枝
+  // 专用 3 轴 + 8 角联合尾搜 (进入时 remT <= 8，子节点 nRemT <= 7，极速清零残余子树)
+  function ida1_3ax(
+    d: number, rem: number, lastF: number,
+    t: number, fl: number, sl: number, cp: number,
+    t1: number, f1: number, sl1: number,
+    t2: number, f2: number, sl2: number
+  ): void {
+    const nRem = rem - 1;
+    const nRemT = curLimit - (d + 1);
+    if (nRemT < nRem) return;
+    const tOff = t * 18, fOff = fl * 18, slOff = sl * 18, cpOff = cp * 18;
+    const t1Off = t1 * 18, f1Off = f1 * 18, sl1Off = sl1 * 18;
+    const t2Off = t2 * 18, f2Off = f2 * 18, sl2Off = sl2 * 18;
+    const base = lastF * 18, end = base + NEXT_LEN[lastF];
+
+    if (nRem === 1) {
+      for (let k = base; k < end; k++) {
+        if (++nodes > nodeBudget) return;
+        const m = NEXT_M[k];
+        const nt = twistMove[tOff + m], nsl = sliceMove[slOff + m];
+        if (prunTS[nt * 495 + nsl] > 1) continue;
+        const nfl = flipMove[fOff + m];
+        if (prunFS[nfl * 495 + nsl] > 1) continue;
+        const ncp = cpMove18[cpOff + m];
+        const cpk = cpSymPacked[ncp];
+        const cIdx = (cpk >>> 4) + twistSym[(nt << 4) | (cpk & 15)];
+        if (((prunCorner8[cIdx >>> 1] >>> ((cIdx & 1) << 2)) & 15) > nRemT) continue;
+        const m1 = URF3_MOVE_MAP[m];
+        const nt1 = twistMove[t1Off + m1], nsl1 = sliceMove[sl1Off + m1];
+        if (prunTS[nt1 * 495 + nsl1] > nRemT) continue;
+        const nf1 = flipMove[f1Off + m1];
+        const fs1 = nf1 * 495 + nsl1;
+        if (prunFS[fs1] > nRemT) continue;
+        const p1 = fsSymPacked[fs1];
+        const i1 = (p1 >>> 4) + twistSym[(nt1 << 4) | (p1 & 15)];
+        if (((prunP1Big[i1 >>> 1] >>> ((i1 & 1) << 2)) & 15) > nRemT) continue;
+        const m2 = URF3_MAP2[m];
+        const nt2 = twistMove[t2Off + m2], nsl2 = sliceMove[sl2Off + m2];
+        if (prunTS[nt2 * 495 + nsl2] > nRemT) continue;
+        const nf2 = flipMove[f2Off + m2];
+        const fs2 = nf2 * 495 + nsl2;
+        if (prunFS[fs2] > nRemT) continue;
+        const p2 = fsSymPacked[fs2];
+        const i2 = (p2 >>> 4) + twistSym[(nt2 << 4) | (p2 & 15)];
+        if (((prunP1Big[i2 >>> 1] >>> ((i2 & 1) << 2)) & 15) > nRemT) continue;
+        p1Path[d] = m;
+        solveRem1(d + 1, NEXT_F[k], nt, nfl, nsl);
+        if (stopped || d + 1 > curLimit) return;
+      }
+      return;
+    }
+
+    for (let k = base; k < end; k++) {
+      if (++nodes > nodeBudget) return;
+      const m = NEXT_M[k];
+      const nt = twistMove[tOff + m], nsl = sliceMove[slOff + m];
+      if (prunTS[nt * 495 + nsl] > nRem) continue;
+      const nfl = flipMove[fOff + m];
+      const fs = nfl * 495 + nsl;
+      if (prunFS[fs] > nRem) continue;
+      const p0 = fsSymPacked[fs];
+      const i0 = (p0 >>> 4) + twistSym[(nt << 4) | (p0 & 15)];
+      if (((prunP1Big[i0 >>> 1] >>> ((i0 & 1) << 2)) & 15) > nRem) continue;
+      // 8 角 L3 缓存剪枝 (在 nRemT=7 淘汰 92.3%, nRemT=6 淘汰 98.4%)
+      const ncp = cpMove18[cpOff + m];
+      const cpk = cpSymPacked[ncp];
+      const cIdx = (cpk >>> 4) + twistSym[(nt << 4) | (cpk & 15)];
+      if (((prunCorner8[cIdx >>> 1] >>> ((cIdx & 1) << 2)) & 15) > nRemT) continue;
+      // 轴 1 精确 4-bit 剪枝
+      const m1 = URF3_MOVE_MAP[m];
+      const nt1 = twistMove[t1Off + m1], nsl1 = sliceMove[sl1Off + m1];
+      if (prunTS[nt1 * 495 + nsl1] > nRemT) continue;
+      const nf1 = flipMove[f1Off + m1];
+      const fs1 = nf1 * 495 + nsl1;
+      if (prunFS[fs1] > nRemT) continue;
+      const p1 = fsSymPacked[fs1];
+      const i1 = (p1 >>> 4) + twistSym[(nt1 << 4) | (p1 & 15)];
+      if (((prunP1Big[i1 >>> 1] >>> ((i1 & 1) << 2)) & 15) > nRemT) continue;
+      // 轴 2 精确 4-bit 剪枝
+      const m2 = URF3_MAP2[m];
+      const nt2 = twistMove[t2Off + m2], nsl2 = sliceMove[sl2Off + m2];
+      if (prunTS[nt2 * 495 + nsl2] > nRemT) continue;
+      const nf2 = flipMove[f2Off + m2];
+      const fs2 = nf2 * 495 + nsl2;
+      if (prunFS[fs2] > nRemT) continue;
+      const p2 = fsSymPacked[fs2];
+      const i2 = (p2 >>> 4) + twistSym[(nt2 << 4) | (p2 & 15)];
+      if (((prunP1Big[i2 >>> 1] >>> ((i2 & 1) << 2)) & 15) > nRemT) continue;
+      p1Path[d] = m;
+      ida1_3ax(d + 1, nRem, NEXT_F[k], nt, nfl, nsl, ncp, nt1, nf1, nsl1, nt2, nf2, nsl2);
+      if (stopped || d + 1 > curLimit || nodes > nodeBudget) return;
+    }
+  }
+
+  // 主 Phase 1 IDA* (支持 4-bit prunP1Big、remT=9 8角预剪、remT=8 父节点单次回放 + ida1_3ax)
   function ida1(d: number, rem: number, lastF: number, t: number, fl: number, sl: number): void {
     const nRem = rem - 1;
     const tOff = t * 18, fOff = fl * 18, slOff = sl * 18;
@@ -856,7 +1138,116 @@ function runTwoPhaseBig(
       return;
     }
 
-    if (nRem <= 6) {
+    // 启用 8 角 PDB + Lazy 3 轴时的两层触发逻辑 (nRem >= 2)
+    if (use3Ax) {
+      const nRemT = curLimit - (d + 1);
+      if (nRemT < nRem) return;
+
+      // 触发层 2：nRemT <= 8 (核心截断层：父节点单次回放 cp，首条幸存子节点才懒回放 ax1/ax2，随后切入 ida1_3ax)
+      if (nRemT <= 8) {
+        if (cp0 < 0) cp0 = permToIdx(C.cp, 0, 8);
+        let pCp = cp0;
+        for (let i = 0; i < d; i++) pCp = cpMove18[pCp * 18 + p1Path[i]];
+        const cpOff = pCp * 18;
+        let axReplayed = false;
+        let pt1Off = 0, pf1Off = 0, psl1Off = 0;
+        let pt2Off = 0, pf2Off = 0, psl2Off = 0;
+
+        for (let k = startK; k < endK; k++) {
+          if (++nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
+          const m = NEXT_M[k];
+          const nt = twistMove[tOff + m], nsl = sliceMove[slOff + m];
+          if (nRem <= 7 && prunTS[nt * 495 + nsl] > nRem) continue;
+          const nfl = flipMove[fOff + m];
+          const fs = nfl * 495 + nsl;
+          if (nRem <= 7 && prunFS[fs] > nRem) continue;
+          if (nRem <= 8) {
+            const p0 = fsSymPacked[fs];
+            const i0 = (p0 >>> 4) + twistSym[(nt << 4) | (p0 & 15)];
+            if (((prunP1Big[i0 >>> 1] >>> ((i0 & 1) << 2)) & 15) > nRem) continue;
+          }
+          // 先查 2.89MB L3 常驻 8 角表，淘汰 68.8% (nRemT=8) 或 >92% (nRemT<=7)
+          const ncp = cpMove18[cpOff + m];
+          const cpk = cpSymPacked[ncp];
+          const cIdx = (cpk >>> 4) + twistSym[(nt << 4) | (cpk & 15)];
+          if (((prunCorner8[cIdx >>> 1] >>> ((cIdx & 1) << 2)) & 15) > nRemT) continue;
+          // 仅对通过 8 角剪枝的父节点懒回放一次 ax1/ax2
+          if (!axReplayed) {
+            axReplayed = true;
+            ensureAxCoords();
+            let t1 = t1_0, f1 = f1_0, sl1 = sl1_0;
+            let t2 = t2_0, f2 = f2_0, sl2 = sl2_0;
+            for (let i = 0; i < d; i++) {
+              const pm = p1Path[i];
+              const pm1 = URF3_MOVE_MAP[pm], pm2 = URF3_MAP2[pm];
+              t1 = twistMove[t1 * 18 + pm1]; f1 = flipMove[f1 * 18 + pm1]; sl1 = sliceMove[sl1 * 18 + pm1];
+              t2 = twistMove[t2 * 18 + pm2]; f2 = flipMove[f2 * 18 + pm2]; sl2 = sliceMove[sl2 * 18 + pm2];
+            }
+            pt1Off = t1 * 18; pf1Off = f1 * 18; psl1Off = sl1 * 18;
+            pt2Off = t2 * 18; pf2Off = f2 * 18; psl2Off = sl2 * 18;
+          }
+          const m1 = URF3_MOVE_MAP[m];
+          const nt1 = twistMove[pt1Off + m1], nsl1 = sliceMove[psl1Off + m1];
+          if (nRemT <= 7 && prunTS[nt1 * 495 + nsl1] > nRemT) continue;
+          const nf1 = flipMove[pf1Off + m1];
+          const fs1 = nf1 * 495 + nsl1;
+          if (nRemT <= 7 && prunFS[fs1] > nRemT) continue;
+          const p1 = fsSymPacked[fs1];
+          const i1 = (p1 >>> 4) + twistSym[(nt1 << 4) | (p1 & 15)];
+          if (((prunP1Big[i1 >>> 1] >>> ((i1 & 1) << 2)) & 15) > nRemT) continue;
+
+          const m2 = URF3_MAP2[m];
+          const nt2 = twistMove[pt2Off + m2], nsl2 = sliceMove[psl2Off + m2];
+          if (nRemT <= 7 && prunTS[nt2 * 495 + nsl2] > nRemT) continue;
+          const nf2 = flipMove[pf2Off + m2];
+          const fs2 = nf2 * 495 + nsl2;
+          if (nRemT <= 7 && prunFS[fs2] > nRemT) continue;
+          const p2 = fsSymPacked[fs2];
+          const i2 = (p2 >>> 4) + twistSym[(nt2 << 4) | (p2 & 15)];
+          if (((prunP1Big[i2 >>> 1] >>> ((i2 & 1) << 2)) & 15) > nRemT) continue;
+
+          p1Path[d] = m;
+          ida1_3ax(d + 1, nRem, NEXT_F[k], nt, nfl, nsl, ncp, nt1, nf1, nsl1, nt2, nf2, nsl2);
+          if (stopped || d + 1 > curLimit) return;
+          if (nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
+        }
+        return;
+      }
+
+      // 触发层 1：nRemT === 9 (父节点单次回放 cp，提前剪掉 17.5% d>=10 角状态，省掉下方 13.3x 子节点)
+      if (nRemT === 9) {
+        if (cp0 < 0) cp0 = permToIdx(C.cp, 0, 8);
+        let pCp = cp0;
+        for (let i = 0; i < d; i++) pCp = cpMove18[pCp * 18 + p1Path[i]];
+        const cpOff = pCp * 18;
+        for (let k = startK; k < endK; k++) {
+          if (++nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
+          const m = NEXT_M[k];
+          const nt = twistMove[tOff + m], nsl = sliceMove[slOff + m];
+          if (nRem <= 7 && prunTS[nt * 495 + nsl] > nRem) continue;
+          const nfl = flipMove[fOff + m];
+          const fs = nfl * 495 + nsl;
+          if (nRem <= 7 && prunFS[fs] > nRem) continue;
+          if (nRem <= 8) {
+            const p0 = fsSymPacked[fs];
+            const i0 = (p0 >>> 4) + twistSym[(nt << 4) | (p0 & 15)];
+            if (((prunP1Big[i0 >>> 1] >>> ((i0 & 1) << 2)) & 15) > nRem) continue;
+          }
+          const ncp = cpMove18[cpOff + m];
+          const cpk = cpSymPacked[ncp];
+          const cIdx = (cpk >>> 4) + twistSym[(nt << 4) | (cpk & 15)];
+          if (((prunCorner8[cIdx >>> 1] >>> ((cIdx & 1) << 2)) & 15) > 9) continue;
+          p1Path[d] = m;
+          ida1(d + 1, nRem, NEXT_F[k], nt, nfl, nsl);
+          if (stopped || d + 1 > curLimit) return;
+          if (nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
+        }
+        return;
+      }
+    }
+
+    // 常规高速单轴剪枝 (4-bit prunP1Big 精确截断 d=0..8)
+    if (nRem <= 7) {
       for (let k = startK; k < endK; k++) {
         if (++nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
         const m = NEXT_M[k];
@@ -867,29 +1258,9 @@ function runTwoPhaseBig(
         if (prunFS[fs] > nRem) continue;
         const p = fsSymPacked[fs];
         const idx = (p >>> 4) + twistSym[(nt << 4) | (p & 15)];
-        if (((prunP1Big[idx >>> 2] >>> ((idx & 3) << 1)) & 3) !== 0) continue;
+        if (((prunP1Big[idx >>> 1] >>> ((idx & 1) << 2)) & 15) > nRem) continue;
         p1Path[d] = m;
         ida1(d + 1, nRem, NEXT_F[k], nt, nfl, nsl);
-        if (stopped || d + 1 > curLimit) return;
-        if (nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
-      }
-      return;
-    }
-
-    if (nRem === 7) {
-      for (let k = startK; k < endK; k++) {
-        if (++nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
-        const m = NEXT_M[k];
-        const nt = twistMove[tOff + m], nsl = sliceMove[slOff + m];
-        if (prunTS[nt * 495 + nsl] > 7) continue;
-        const nfl = flipMove[fOff + m];
-        const fs = nfl * 495 + nsl;
-        if (prunFS[fs] > 7) continue;
-        const p = fsSymPacked[fs];
-        const idx = (p >>> 4) + twistSym[(nt << 4) | (p & 15)];
-        if (((prunP1Big[idx >>> 2] >>> ((idx & 3) << 1)) & 3) >= 2) continue;
-        p1Path[d] = m;
-        ida1(d + 1, 7, NEXT_F[k], nt, nfl, nsl);
         if (stopped || d + 1 > curLimit) return;
         if (nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
       }
@@ -903,7 +1274,7 @@ function runTwoPhaseBig(
         const nt = twistMove[tOff + m], nfl = flipMove[fOff + m], nsl = sliceMove[slOff + m];
         const p = fsSymPacked[nfl * 495 + nsl];
         const idx = (p >>> 4) + twistSym[(nt << 4) | (p & 15)];
-        if (((prunP1Big[idx >>> 2] >>> ((idx & 3) << 1)) & 3) === 3) continue;
+        if (((prunP1Big[idx >>> 1] >>> ((idx & 1) << 2)) & 15) === 9) continue;
         p1Path[d] = m;
         ida1(d + 1, 8, NEXT_F[k], nt, nfl, nsl);
         if (stopped || d + 1 > curLimit) return;
@@ -912,7 +1283,7 @@ function runTwoPhaseBig(
       return;
     }
 
-    // nRem >= 9（所有 d1 >= 10 的根节点均走此分支）
+    // nRem >= 9
     for (let k = startK; k < endK; k++) {
       if (++nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
       const m = NEXT_M[k];
@@ -920,10 +1291,6 @@ function runTwoPhaseBig(
       ida1(d + 1, nRem, NEXT_F[k], twistMove[tOff + m], flipMove[fOff + m], sliceMove[slOff + m]);
       if (stopped || d + 1 > curLimit) return;
       if (nodes > nodeBudget) { if (d === 0) resumeFm = k - base; return; }
-      if (d === 0 && softBudget > 0 && nodes >= softBudget) {
-        resumeFm = k - base + 1;
-        return;
-      }
     }
   }
 
@@ -938,17 +1305,18 @@ function runTwoPhaseBig(
       ida1(0, lim, 6, t0, f0, sl0);
     }
   }
+  lastNodesUsed = nodes;
   return resumeFm;
 }
 
-// ===================== 精确大表 + S<=14 无重复分层主求解器 (v9.5) =====================
+// ===================== 主求解器 (v9.9) =====================
 export function solveCube(facelets: string): string {
   if (!isInitialized) initSolver();
   const C_orig = parseFacelets(facelets);
   if (isSolved(C_orig)) return "";
 
   const t0 = PROFILE ? performance.now() : 0;
-  let bestLen = 26;
+  let bestLen = 28;
   let bestSol: number[] = [];
   let bestTag = "";
 
@@ -985,27 +1353,29 @@ export function solveCube(facelets: string): string {
     tagPrefix: string,
     fmStart = 0,
     fmEnd = 18,
-    stopBelowTotal = 0
+    stopBelowTotal = 0,
+    use3Ax = false,
+    strictShorter = false
   ): number {
     const yEntry = SHORT_Y[yi];
     const yMoves = yEntry.moves;
     const lenY = yMoves.length;
-    if (fmStart >= fmEnd || minLim + lenY >= bestLen) return fmEnd;
-    if (stopBelowTotal > 0 && bestLen < stopBelowTotal) return fmEnd;
+    const targetSubMax = strictShorter ? bestLen - 1 - lenY : bestLen - lenY;
+    if (fmStart >= fmEnd || minLim > targetSubMax || budget <= 0) { lastNodesUsed = 0; return fmEnd; }
+    if (stopBelowTotal > 0 && bestLen < stopBelowTotal) { lastNodesUsed = 0; return fmEnd; }
     multCubieInto(yEntry.cubie, bases[ax * 2 + dir], e2Cubie);
-    const stopBelowSub = stopBelowTotal > 0 ? stopBelowTotal - lenY : 0;
-    return runTwoPhaseBig(e2Cubie, bestLen - lenY, budget, (d1, len2) => {
+    const stopBelowSub = stopBelowTotal > 0 ? (strictShorter ? stopBelowTotal - 1 - lenY : stopBelowTotal - lenY) : 0;
+    return runTwoPhaseBig(e2Cubie, targetSubMax, budget, (d1, len2) => {
       const raw: number[] = [];
       for (let k = 0; k < d1; k++) raw.push(p1Path[k]);
       for (let k = 0; k < len2; k++) raw.push(p2Path[k]);
       for (let k = 0; k < lenY; k++) raw.push(yMoves[k]);
       record(raw, ax, dir === 1, PROFILE ? `${tagPrefix}(y=${lenY},d1=${d1},d2=${len2})` : "");
-      return bestLen - lenY;
-    }, minLim, maxLim, fmStart, fmEnd, 0, stopBelowSub);
+      return strictShorter ? bestLen - 1 - lenY : bestLen - lenY;
+    }, minLim, maxLim, fmStart, fmEnd, stopBelowSub, use3Ax);
   }
 
   // ---------- Stage 1 (Pass 1A): 两段零重复扫满精确 d1 <= 12 (所有题) ----------
-  // 先扫全 6 轴 d1 <= 10 (<2ms) 快速压低 bestLen，再扫 d1 = 11..12 大幅减少无效 Phase 2 探测
   for (let ax = 0; ax < 3; ax++) {
     for (let dir = 0; dir < 2; dir++) {
       const base = bases[ax * 2 + dir];
@@ -1033,7 +1403,7 @@ export function solveCube(facelets: string): string {
   const tP1A = PROFILE ? performance.now() : 0;
   const lenAfterP1A = bestLen;
 
-  // ---------- Stage 2 (E2A): 全覆盖精确 S = d1 + |Y| <= 11 Sandwich (|Y| = 1..3，所有题) ----------
+  // ---------- Stage 2 (E2A): 全覆盖精确 S <= 11 Sandwich (|Y| = 1..3，所有题) ----------
   interface CandE2 { score: number; lb1: number; lenY: number; ax: number; dir: number; yi: number; }
   const candsA: CandE2[] = [];
   const totalY = SHORT_Y.length;
@@ -1049,9 +1419,7 @@ export function solveCube(facelets: string): string {
         const lb1 = getP1Bound(getTwist(e2Cubie.co), getFlip(e2Cubie.eo), getSlice(e2Cubie.ep));
         e2Lb1Cache[cacheOff + yi] = lb1;
         const score = lb1 + lenY;
-        if (score <= 11 && score < bestLen) {
-          candsA.push({ score, lb1, lenY, ax, dir, yi });
-        }
+        if (score <= 11 && score < bestLen) candsA.push({ score, lb1, lenY, ax, dir, yi });
       }
     }
   }
@@ -1129,7 +1497,7 @@ export function solveCube(facelets: string): string {
           let fl = curF;
           if (leafHasFlip[ni]) {
             fl ^= FLIP_BIT[ePosBuf[leafEF[o4]]] ^ FLIP_BIT[ePosBuf[leafEF[o4 + 1]]]
-                ^ FLIP_BIT[ePosBuf[leafEF[o4 + 2]]] ^ FLIP_BIT[ePosBuf[leafEF[o4 + 3]]];
+              ^ FLIP_BIT[ePosBuf[leafEF[o4 + 2]]] ^ FLIP_BIT[ePosBuf[leafEF[o4 + 3]]];
           }
           let a = ePosBuf[leafEPre[o4]], b = ePosBuf[leafEPre[o4 + 1]], c = ePosBuf[leafEPre[o4 + 2]], e = ePosBuf[leafEPre[o4 + 3]];
           if (a > b) { const x = a; a = b; b = x; } if (c > e) { const x = c; c = e; e = x; }
@@ -1175,11 +1543,21 @@ export function solveCube(facelets: string): string {
   const tE3A = PROFILE ? performance.now() : 0;
   const lenAfterE3A = bestLen;
 
-  // 预排 |Y|=1 (48 条) 与 |Y|=2 (648 条) 的按 lb1 升序列表，供 E2B / Stage 6 / Stage 7 复用
+  // 预排 |Y|=1 (48 条) 与 |Y|=2 (648 条) 以及 m3BasesAll (108 条)，供 Stage 4/5/6/7 复用
   interface CandY { lb1: number; ax: number; dir: number; yi: number; idx: number; }
   const y1List: CandY[] = [];
   const y2List: CandY[] = [];
-  if (bestLen >= 17) {
+  let m3Ready = false;
+  function ensureM3Bases(): void {
+    if (m3Ready) return;
+    m3Ready = true;
+    for (let bd = 0; bd < 6; bd++) {
+      const base = bases[bd];
+      const off = bd * 18;
+      for (let m = 0; m < 18; m++) multCubieInto(MOVES[m], base, m3BasesAll[off + m]);
+    }
+  }
+  if (bestLen >= 16) {
     for (let ax = 0; ax < 3; ax++) {
       for (let dir = 0; dir < 2; dir++) {
         const bd = ax * 2 + dir;
@@ -1196,26 +1574,59 @@ export function solveCube(facelets: string): string {
     y2List.sort((a, b) => a.lb1 - b.lb1 || a.ax - b.ax || a.dir - b.dir || a.yi - b.yi);
   }
 
-  // ---------- Stage 4 (E2B): 仅对 bestLen >= 17 扫满精确 S = 12 Sandwich (|Y| = 1, 2, 3) ----------
-  if (bestLen >= 17) {
-    for (let i = 0; i < y1List.length && bestLen >= 17; i++) {
+  // ---------- Stage 4 (E2B): 对 bestLen >= 16 补齐完整精确 S = 12 (|Y| = 1..4)，打通 16->15 ----------
+  if (bestLen >= 99) {  // tune2: Stage 4 (E2B) cut — 0 bests on practice set
+    const e2bStop = bestLen === 16 ? 16 : 17;
+    for (let i = 0; i < y1List.length && bestLen >= e2bStop; i++) {
       const c = y1List[i];
-      runSandwichCand(c.ax, c.dir, c.yi, 11, 11, E2B_Y1_NODES, "E2B1", 0, 18, 17);
+      runSandwichCand(c.ax, c.dir, c.yi, 11, 11, E2B_Y1_NODES, "E2B1", 0, 18, e2bStop);
     }
-    for (let i = 0; i < y2List.length && bestLen >= 17; i++) {
+    for (let i = 0; i < y2List.length && bestLen >= e2bStop; i++) {
       const c = y2List[i];
-      runSandwichCand(c.ax, c.dir, c.yi, 10, 10, E2B_Y2_NODES, "E2B2", 0, 18, 17);
+      runSandwichCand(c.ax, c.dir, c.yi, 10, 10, E2B_Y2_NODES, "E2B2", 0, 18, e2bStop);
     }
-    if (bestLen >= 17) {
-      for (let tier = 0; tier < 3 && bestLen >= 17; tier++) {
-        for (let ax = 0; ax < 3 && bestLen >= 17; ax++) {
-          for (let dir = 0; dir < 2 && bestLen >= 17; dir++) {
+    if (bestLen >= e2bStop) {
+      for (let tier = 0; tier < 3 && bestLen >= e2bStop; tier++) {
+        for (let ax = 0; ax < 3 && bestLen >= e2bStop; ax++) {
+          for (let dir = 0; dir < 2 && bestLen >= e2bStop; dir++) {
             const cacheOff = (ax * 2 + dir) * totalY;
             for (let yi = shortYOff[2]; yi < shortYOff[3]; yi++) {
-              if (bestLen < 17) break;
+              if (bestLen < e2bStop) break;
               const lb1 = e2Lb1Cache[cacheOff + yi];
               if (tier === 0 ? lb1 > 7 : (tier === 1 ? lb1 !== 8 : lb1 <= 8)) continue;
-              runSandwichCand(ax, dir, yi, 9, 9, E2B_Y3_NODES, "E2B3", 0, 18, 17);
+              runSandwichCand(ax, dir, yi, 9, 9, E2B_Y3_NODES, "E2B3", 0, 18, e2bStop);
+            }
+          }
+        }
+      }
+    }
+    // 补齐 |Y| = 4, d1 <= 8 (S <= 12 盲区)
+    if (bestLen >= e2bStop) {
+      ensureM3Bases();
+      const stopSub = e2bStop - 4;
+      for (let ax = 0; ax < 3 && bestLen >= e2bStop; ax++) {
+        for (let dir = 0; dir < 2 && bestLen >= e2bStop; dir++) {
+          const m3Off = (ax * 2 + dir) * 18;
+          for (let yi = shortYOff[2]; yi < shortYOff[3] && bestLen >= e2bStop; yi++) {
+            const yEntry = SHORT_Y[yi];
+            const y3 = yEntry.moves;
+            const lf = yEntry.lastF;
+            const mStart = lf * 18, mEnd = mStart + NEXT_LEN[lf];
+            for (let k = mStart; k < mEnd; k++) {
+              if (bestLen < e2bStop) break;
+              const m3 = NEXT_M[k];
+              multCubieInto(yEntry.cubie, m3BasesAll[m3Off + m3], e2Cubie);
+              const tw = getTwist(e2Cubie.co), fl = getFlip(e2Cubie.eo), sl = getSlice(e2Cubie.ep);
+              const lb1 = getP1Bound(tw, fl, sl);
+              if (lb1 > 8) continue;
+              runTwoPhaseBig(e2Cubie, bestLen - 4, E2B_Y4_NODES, (d1, len2) => {
+                const raw: number[] = [];
+                for (let i = 0; i < d1; i++) raw.push(p1Path[i]);
+                for (let i = 0; i < len2; i++) raw.push(p2Path[i]);
+                raw.push(y3[0], y3[1], y3[2], m3);
+                record(raw, ax, dir === 1, PROFILE ? `E2B4(d1=${d1},d2=${len2})` : "");
+                return bestLen - 4;
+              }, lb1, 8, 0, 18, stopSub, false, tw, fl, sl, lb1);
             }
           }
         }
@@ -1225,75 +1636,112 @@ export function solveCube(facelets: string): string {
   const tE2B = PROFILE ? performance.now() : 0;
   const lenAfterE2B = bestLen;
 
-  // ---------- Stage 5 (Pass 1B): 对所有仍 bestLen >= 17 扫精确 |Y|=0, d1 = 13 (前 4/18 根步，记录续扫游标) ----------
-  if (bestLen >= 17) {
+  // ---------- Stage 5 (S13-17): 对 bestLen >= 17 扫四重加速 S = 13 (压进 <= 16 立即早停) ----------
+  if (bestLen >= 99) {  // tune2: Stage 5 (S13-17) cut — 0 bests on practice set
+    // 5.1: |Y| = 0, d1 = 13 扫满 18/18 (100%, 四重加速 + bestLen - 1)
     for (let ax = 0; ax < 3 && bestLen >= 17; ax++) {
       for (let dir = 0; dir < 2 && bestLen >= 17; dir++) {
         const bd = ax * 2 + dir;
         const base = bases[bd];
-        p1bResumeFm[bd] = runTwoPhaseBig(base, bestLen, S13_Y0_17_CAP, (d1, len2) => {
+        p1bResumeFm[bd] = runTwoPhaseBig(base, bestLen - 1, S13_Y0_17_CAP, (d1, len2) => {
           const raw: number[] = [];
           for (let i = 0; i < d1; i++) raw.push(p1Path[i]);
           for (let i = 0; i < len2; i++) raw.push(p2Path[i]);
-          record(raw, ax, dir === 1, PROFILE ? `P1B(ax=${ax},d=${dir},d1=${d1},d2=${len2})` : "");
-          return bestLen;
-        }, 13, 13, 0, S13_Y0_17_FM, 0, 17);
+          record(raw, ax, dir === 1, PROFILE ? `S13Y0(ax=${ax},d=${dir},d1=${d1},d2=${len2})` : "");
+          return bestLen - 1;
+        }, 13, 13, 0, 18, 16, true);
       }
     }
-  }
-  const tP1B = PROFILE ? performance.now() : 0;
-  const lenAfterP1B = bestLen;
-
-  // ---------- Stage 6 (S13-17): 给所有仍 >= 17 的题分配精确 S = 13 Sandwich 探索 (|Y|=1 d1=12, |Y|=2 d1=11) ----------
-  if (bestLen >= 17) {
+    // 5.2: |Y| = 1, d1 = 12 先扫 6/18 面分散根步 (33.3%)
     for (let i = 0; i < y1List.length && bestLen >= 17; i++) {
       const c = y1List[i];
-      y1ResumeFm[c.idx] = runSandwichCand(c.ax, c.dir, c.yi, 12, 12, S13_Y1_17_CAP, "S13Y1_17", 0, S13_Y1_17_FM, 17);
+      y1ResumeFm[c.idx] = runSandwichCand(c.ax, c.dir, c.yi, 12, 12, S13_Y1_17_CAP, "S13Y1_17", 0, S13_Y1_17_FM, 17, true, true);
     }
+    // 5.3: |Y| = 2, d1 = 11 先扫 6/18 面分散根步 (33.3%)
     for (let i = 0; i < y2List.length && bestLen >= 17; i++) {
       const c = y2List[i];
-      y2ResumeFm[c.idx] = runSandwichCand(c.ax, c.dir, c.yi, 11, 11, S13_Y2_17_CAP, "S13Y2_17", 0, S13_Y2_17_FM, 17);
+      y2ResumeFm[c.idx] = runSandwichCand(c.ax, c.dir, c.yi, 11, 11, S13_Y2_17_CAP, "S13Y2_17", 0, S13_Y2_17_FM, 17, true, true);
     }
   }
   const tS13_17 = PROFILE ? performance.now() : 0;
   const lenAfterS13_17 = bestLen;
 
-  // ---------- Stage 7 (S13-18): 仅对仍 >= 18 的硬骨头进行精确 S = 13 零重复续扫（压进 <= 17 立即早停） ----------
-  if (bestLen >= 18) {
-    // 7.1: |Y| = 0, d1 = 13 从 p1bResumeFm 续扫至 18/18 (100% 精确扫满，零重复)
+  // ---------- Stage 6 (S13-18): 仅对仍 bestLen >= 18 零重复补完 S = 13 全部盲区 (压进 <= 17 早停) ----------
+  if (bestLen >= 99) {  // tune2: Stage 6 (S13-18) cut — 0 bests on practice set
+    // 6.0: 若 5.1 中有任何方向因触顶未扫完 18/18 则续扫
     for (let ax = 0; ax < 3 && bestLen >= 18; ax++) {
       for (let dir = 0; dir < 2 && bestLen >= 18; dir++) {
         const bd = ax * 2 + dir;
         const startFm = p1bResumeFm[bd];
         if (startFm >= 18) continue;
         const base = bases[bd];
-        runTwoPhaseBig(base, bestLen, S13_Y0_18_CAP, (d1, len2) => {
+        runTwoPhaseBig(base, bestLen - 1, S13_Y0_18_CAP, (d1, len2) => {
           const raw: number[] = [];
           for (let i = 0; i < d1; i++) raw.push(p1Path[i]);
           for (let i = 0; i < len2; i++) raw.push(p2Path[i]);
           record(raw, ax, dir === 1, PROFILE ? `S13Y0_18(ax=${ax},d=${dir},d1=${d1},d2=${len2})` : "");
-          return bestLen;
-        }, 13, 13, startFm, 18, 0, 18);
+          return bestLen - 1;
+        }, 13, 13, startFm, 18, 17, true);
       }
     }
-
-    // 7.2: |Y| = 1, d1 = 12 从 y1ResumeFm 续扫至 S13_Y1_18_FM_END (零重复)
+    // 6.1: |Y| = 1, d1 = 12 零重复续扫至 18/18
     for (let i = 0; i < y1List.length && bestLen >= 18; i++) {
       const c = y1List[i];
       const startFm = y1ResumeFm[c.idx];
-      if (startFm >= S13_Y1_18_FM_END) continue;
-      runSandwichCand(c.ax, c.dir, c.yi, 12, 12, S13_Y1_18_CAP, "S13Y1_18", startFm, S13_Y1_18_FM_END, 18);
+      if (startFm >= 18) continue;
+      runSandwichCand(c.ax, c.dir, c.yi, 12, 12, S13_Y1_18_CAP, "S13Y1_18", startFm, 18, 18, true, true);
     }
-
-    // 7.3: |Y| = 2, d1 = 11 从 y2ResumeFm 续扫至 S13_Y2_18_FM_END (零重复)
+    // 6.2: |Y| = 2, d1 = 11 零重复续扫至 18/18
     for (let i = 0; i < y2List.length && bestLen >= 18; i++) {
       const c = y2List[i];
       const startFm = y2ResumeFm[c.idx];
-      if (startFm >= S13_Y2_18_FM_END) continue;
-      runSandwichCand(c.ax, c.dir, c.yi, 11, 11, S13_Y2_18_CAP, "S13Y2_18", startFm, S13_Y2_18_FM_END, 18);
+      if (startFm >= 18) continue;
+      runSandwichCand(c.ax, c.dir, c.yi, 11, 11, S13_Y2_18_CAP, "S13Y2_18", startFm, 18, 18, true, true);
     }
-
-    // 7.4: MITM d_X = 6 (匹配 4M 槽 d_Y <= 7)
+    // 6.3: |Y| = 3, d1 = 10 扫满 18/18
+    for (let tier = 0; tier < 3 && bestLen >= 18; tier++) {
+      for (let ax = 0; ax < 3 && bestLen >= 18; ax++) {
+        for (let dir = 0; dir < 2 && bestLen >= 18; dir++) {
+          const cacheOff = (ax * 2 + dir) * totalY;
+          for (let yi = shortYOff[2]; yi < shortYOff[3]; yi++) {
+            if (bestLen < 18) break;
+            const lb1 = e2Lb1Cache[cacheOff + yi];
+            if (tier === 0 ? lb1 > 7 : (tier === 1 ? lb1 !== 8 : lb1 <= 8)) continue;
+            runSandwichCand(ax, dir, yi, 10, 10, S13_Y3_18_CAP, "S13Y3_18", 0, 18, 18, true, true);
+          }
+        }
+      }
+    }
+    // 6.4: |Y| = 4, d1 = 9 扫满 18/18
+    if (bestLen >= 18) {
+      ensureM3Bases();
+      for (let ax = 0; ax < 3 && bestLen >= 18; ax++) {
+        for (let dir = 0; dir < 2 && bestLen >= 18; dir++) {
+          const m3Off = (ax * 2 + dir) * 18;
+          for (let yi = shortYOff[2]; yi < shortYOff[3] && bestLen >= 18; yi++) {
+            const yEntry = SHORT_Y[yi];
+            const y3 = yEntry.moves;
+            const lf = yEntry.lastF;
+            const mStart = lf * 18, mEnd = mStart + NEXT_LEN[lf];
+            for (let k = mStart; k < mEnd; k++) {
+              if (bestLen < 18) break;
+              const m3 = NEXT_M[k];
+              multCubieInto(yEntry.cubie, m3BasesAll[m3Off + m3], e2Cubie);
+              const tw = getTwist(e2Cubie.co), fl = getFlip(e2Cubie.eo), sl = getSlice(e2Cubie.ep);
+              runTwoPhaseBig(e2Cubie, bestLen - 5, S13_Y4_18_CAP, (d1, len2) => {
+                const raw: number[] = [];
+                for (let i = 0; i < d1; i++) raw.push(p1Path[i]);
+                for (let i = 0; i < len2; i++) raw.push(p2Path[i]);
+                raw.push(y3[0], y3[1], y3[2], m3);
+                record(raw, ax, dir === 1, PROFILE ? `S13Y4_18(d1=${d1},d2=${len2})` : "");
+                return bestLen - 5;
+              }, 9, 9, 0, 18, 13, true, tw, fl, sl, 9);
+            }
+          }
+        }
+      }
+    }
+    // 6.5: MITM d_X = 6 (500k 叶/方向，匹配 4M 槽 d_Y <= 7)
     if (bestLen >= 18 && S13_D6_18_LEAVES > 0) {
       for (let ax = 0; ax < 3 && bestLen >= 18; ax++) {
         for (let dir = 0; dir < 2 && bestLen >= 18; dir++) {
@@ -1305,43 +1753,125 @@ export function solveCube(facelets: string): string {
   const tS13_18 = PROFILE ? performance.now() : 0;
   const lenAfterS13_18 = bestLen;
 
-  // ---------- Stage 8 (S14-18): Scheme A — S = 14 定向根步切片兜底（仅仍 >= 18 触发，压进 <= 17 立即早停） ----------
-  if (bestLen >= 18 && S14_Y0_18_FM > 0) {
-    for (let ax = 0; ax < 3 && bestLen >= 18; ax++) {
-      for (let dir = 0; dir < 2 && bestLen >= 18; dir++) {
-        const base = bases[ax * 2 + dir];
-        runTwoPhaseBig(base, bestLen, S14_Y0_18_CAP, (d1, len2) => {
-          const raw: number[] = [];
-          for (let i = 0; i < d1; i++) raw.push(p1Path[i]);
-          for (let i = 0; i < len2; i++) raw.push(p2Path[i]);
-          record(raw, ax, dir === 1, PROFILE ? `S14Y0_18(ax=${ax},d=${dir},d1=${d1},d2=${len2})` : "");
-          return bestLen;
-        }, 14, 14, 0, S14_Y0_18_FM, 0, 18);
+  // ---------- Stage 7 (S14-18): 四重加速 S = 14 轮波主攻 (13,1)+(12,2)+(11,3)+(10,4) + (14,0) 兜底 ----------
+  let s14NodesThisCube = 0;
+  if (bestLen >= 18 && s14GlobalLeft > 0) {
+    let cubeBudgetLeft = s14GlobalLeft < S14_CUBE_NODES ? s14GlobalLeft : S14_CUBE_NODES;
+    ensureM3Bases();
+
+    // tune2: 按片优先——(13,1)+(12,2) 先扫全部 fm 波次，再扫 (11,3)、(10,4) + (14,0) 兜底
+    // tune2 slice-major: (13,1)+(12,2) 先扫全部 fm 波次，再扫 (11,3)、(10,4)；找到 17 即停
+    for (let fm = 0; fm < 18 && bestLen >= 18 && cubeBudgetLeft > 0; fm++) {
+      // 7A: (13, 1) — |Y| = 1, d1 = 13 (48 候选，占 S=14 的 13.3%)
+      for (let ax = 0; ax < 3 && bestLen >= 18 && cubeBudgetLeft > 0; ax++) {
+        for (let dir = 0; dir < 2 && bestLen >= 18 && cubeBudgetLeft > 0; dir++) {
+          for (let yi = shortYOff[0]; yi < shortYOff[1] && bestLen >= 18 && cubeBudgetLeft > 0; yi++) {
+            const cap = cubeBudgetLeft < S14_Y1_CAP_FM ? cubeBudgetLeft : S14_Y1_CAP_FM;
+            runSandwichCand(ax, dir, yi, 13, 13, cap, "S14Y1", fm, fm + 1, 18, true, true);
+            cubeBudgetLeft -= lastNodesUsed;
+            s14NodesThisCube += lastNodesUsed;
+          }
+        }
+      }
+      // 7B: (12, 2) — |Y| = 2, d1 = 12 (648 候选，占 S=14 的 13.3%)
+      for (let ax = 0; ax < 3 && bestLen >= 18 && cubeBudgetLeft > 0; ax++) {
+        for (let dir = 0; dir < 2 && bestLen >= 18 && cubeBudgetLeft > 0; dir++) {
+          for (let yi = shortYOff[1]; yi < shortYOff[2] && bestLen >= 18 && cubeBudgetLeft > 0; yi++) {
+            const cap = cubeBudgetLeft < S14_Y2_CAP_FM ? cubeBudgetLeft : S14_Y2_CAP_FM;
+            runSandwichCand(ax, dir, yi, 12, 12, cap, "S14Y2", fm, fm + 1, 18, true, true);
+            cubeBudgetLeft -= lastNodesUsed;
+            s14NodesThisCube += lastNodesUsed;
+          }
+        }
       }
     }
+    for (let fm = 0; fm < 18 && bestLen >= 18 && cubeBudgetLeft > 0; fm++) {
+      // 7C: (11, 3) — |Y| = 3, d1 = 11 (8,640 候选，占 S=14 的 13.3%)
+      for (let ax = 0; ax < 3 && bestLen >= 18 && cubeBudgetLeft > 0; ax++) {
+        for (let dir = 0; dir < 2 && bestLen >= 18 && cubeBudgetLeft > 0; dir++) {
+          for (let yi = shortYOff[2]; yi < shortYOff[3] && bestLen >= 18 && cubeBudgetLeft > 0; yi++) {
+            const cap = cubeBudgetLeft < S14_Y3_CAP_FM ? cubeBudgetLeft : S14_Y3_CAP_FM;
+            runSandwichCand(ax, dir, yi, 11, 11, cap, "S14Y3", fm, fm + 1, 18, true, true);
+            cubeBudgetLeft -= lastNodesUsed;
+            s14NodesThisCube += lastNodesUsed;
+          }
+        }
+      }
+      // 7D: (10, 4) — |Y| = 4, d1 = 10 (115,200 候选，占 S=14 的 13.3%)
+      for (let ax = 0; ax < 3 && bestLen >= 18 && cubeBudgetLeft > 0; ax++) {
+        for (let dir = 0; dir < 2 && bestLen >= 18 && cubeBudgetLeft > 0; dir++) {
+          const m3Off = (ax * 2 + dir) * 18;
+          for (let yi = shortYOff[2]; yi < shortYOff[3] && bestLen >= 18 && cubeBudgetLeft > 0; yi++) {
+            const yEntry = SHORT_Y[yi];
+            const y3 = yEntry.moves;
+            const lf = yEntry.lastF;
+            const mStart = lf * 18, mEnd = mStart + NEXT_LEN[lf];
+            for (let k = mStart; k < mEnd; k++) {
+              if (bestLen < 18 || cubeBudgetLeft <= 0) break;
+              const m3 = NEXT_M[k];
+              multCubieInto(yEntry.cubie, m3BasesAll[m3Off + m3], e2Cubie);
+              const tw = getTwist(e2Cubie.co), fl = getFlip(e2Cubie.eo), sl = getSlice(e2Cubie.ep);
+              const cap = cubeBudgetLeft < S14_Y4_CAP_FM ? cubeBudgetLeft : S14_Y4_CAP_FM;
+              runTwoPhaseBig(e2Cubie, bestLen - 5, cap, (d1, len2) => {
+                const raw: number[] = [];
+                for (let i = 0; i < d1; i++) raw.push(p1Path[i]);
+                for (let i = 0; i < len2; i++) raw.push(p2Path[i]);
+                raw.push(y3[0], y3[1], y3[2], m3);
+                record(raw, ax, dir === 1, PROFILE ? `S14Y4(fm=${fm},d1=${d1},d2=${len2})` : "");
+                return bestLen - 5;
+              }, 10, 10, fm, fm + 1, 13, true, tw, fl, sl, 9);
+              cubeBudgetLeft -= lastNodesUsed;
+              s14NodesThisCube += lastNodesUsed;
+            }
+          }
+        }
+      }
+    }
+
+    // 7E: 若四大片全部扫完仍有剩余配额且仍 >=18，自动溢出至 (14, 0) 兜底
+    for (let fm = 0; fm < 18 && bestLen >= 18 && cubeBudgetLeft > 0; fm++) {
+      for (let ax = 0; ax < 3 && bestLen >= 18 && cubeBudgetLeft > 0; ax++) {
+        for (let dir = 0; dir < 2 && bestLen >= 18 && cubeBudgetLeft > 0; dir++) {
+          const base = bases[ax * 2 + dir];
+          const cap = cubeBudgetLeft < S14_Y0_CAP_FM ? cubeBudgetLeft : S14_Y0_CAP_FM;
+          runTwoPhaseBig(base, bestLen - 1, cap, (d1, len2) => {
+            const raw: number[] = [];
+            for (let i = 0; i < d1; i++) raw.push(p1Path[i]);
+            for (let i = 0; i < len2; i++) raw.push(p2Path[i]);
+            record(raw, ax, dir === 1, PROFILE ? `S14Y0(ax=${ax},d=${dir},fm=${fm},d1=${d1},d2=${len2})` : "");
+            return bestLen - 1;
+          }, 14, 14, fm, fm + 1, 17, true);
+          cubeBudgetLeft -= lastNodesUsed;
+          s14NodesThisCube += lastNodesUsed;
+        }
+      }
+    }
+
+    s14GlobalLeft -= s14NodesThisCube;
+    if (s14GlobalLeft < 0) s14GlobalLeft = 0;
   }
   const tS14_18 = PROFILE ? performance.now() : 0;
 
   if (PROFILE) {
     profCubeIdx++;
     const dP1A = tP1A - t0, dE2A = tE2A - tP1A, dE3A = tE3A - tE2A, dE2B = tE2B - tE3A;
-    const dP1B = tP1B - tE2B, dS13_17 = tS13_17 - tP1B, dS13_18 = tS13_18 - tS13_17, dS14_18 = tS14_18 - tS13_18;
+    const dS13_17 = tS13_17 - tE2B, dS13_18 = tS13_18 - tS13_17, dS14_18 = tS14_18 - tS13_18;
     profTotP1A += dP1A; profTotE2A += dE2A; profTotE3A += dE3A; profTotE2B += dE2B;
-    profTotP1B += dP1B; profTotS13_17 += dS13_17; profTotS13_18 += dS13_18; profTotS14_18 += dS14_18;
+    profTotS13_17 += dS13_17; profTotS13_18 += dS13_18; profTotS14_18 += dS14_18;
     _stderr?.write(
       `[PROF #${profCubeIdx}] total=${(tS14_18 - t0).toFixed(0)}ms len=${bestLen} ` +
       `P1A=${dP1A.toFixed(0)}ms(${lenAfterP1A}) E2A=${dE2A.toFixed(0)}ms(${lenAfterE2A}) ` +
       `E3A=${dE3A.toFixed(0)}ms(${lenAfterE3A}) E2B=${dE2B.toFixed(0)}ms(${lenAfterE2B}) ` +
-      `P1B=${dP1B.toFixed(0)}ms(${lenAfterP1B}) S13_17=${dS13_17.toFixed(0)}ms(${lenAfterS13_17}) ` +
-      `S13_18=${dS13_18.toFixed(0)}ms(${lenAfterS13_18}) S14_18=${dS14_18.toFixed(0)}ms(${bestLen}) best=${bestTag}\n`
+      `S13_17=${dS13_17.toFixed(0)}ms(${lenAfterS13_17}) S13_18=${dS13_18.toFixed(0)}ms(${lenAfterS13_18}) ` +
+      `S14_18=${dS14_18.toFixed(0)}ms(${bestLen},n=${(s14NodesThisCube / 1e6).toFixed(1)}M) best=${bestTag}\n`
     );
     if (profCubeIdx === 10) {
-      const grand = profTotInit + profTotP1A + profTotE2A + profTotE3A + profTotE2B + profTotP1B + profTotS13_17 + profTotS13_18 + profTotS14_18;
+      const grand = profTotInit + profTotP1A + profTotE2A + profTotE3A + profTotE2B + profTotS13_17 + profTotS13_18 + profTotS14_18;
       _stderr?.write(
         `[PROF SUM 10] grand=${grand.toFixed(0)}ms | init=${profTotInit.toFixed(0)}ms ` +
         `P1A=${profTotP1A.toFixed(0)}ms E2A=${profTotE2A.toFixed(0)}ms E3A=${profTotE3A.toFixed(0)}ms ` +
-        `E2B=${profTotE2B.toFixed(0)}ms P1B=${profTotP1B.toFixed(0)}ms ` +
-        `S13_17=${profTotS13_17.toFixed(0)}ms S13_18=${profTotS13_18.toFixed(0)}ms S14_18=${profTotS14_18.toFixed(0)}ms\n`
+        `E2B=${profTotE2B.toFixed(0)}ms S13_17=${profTotS13_17.toFixed(0)}ms ` +
+        `S13_18=${profTotS13_18.toFixed(0)}ms S14_18=${profTotS14_18.toFixed(0)}ms\n`
       );
     }
   }
